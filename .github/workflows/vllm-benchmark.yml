@@ -106,6 +106,23 @@ on:
         description: "Additional vllm bench serve arguments (optional)"
         required: false
         default: ""
+      quality_eval:
+        description: "Quality test to run after the speed benchmark"
+        type: choice
+        required: true
+        default: "none"
+        options:
+          - "none"
+          - "tab-anonymization"
+      eval_limit:
+        description: "Number of test documents for the quality test, 0 = all"
+        required: false
+        default: "0"
+      enable_thinking:
+        description: "Enable the model's thinking mode in the quality test"
+        type: boolean
+        required: false
+        default: false
       keep_pod_on_failure:
         description: "Keep the pod if the run fails (to read vLLM logs in RunPod console; remove it manually)"
         type: boolean
@@ -256,6 +273,25 @@ jobs:
             --result-filename benchmark_result.json \
             | tee benchmark_output.log
 
+      - name: Run Quality Evaluation
+        if: inputs.quality_eval == 'tab-anonymization'
+        env:
+          SERVED_MODEL: ${{ inputs.model }}
+          EVAL_CONCURRENCY: 32
+        run: |
+          source vllm-env/bin/activate
+          THINK_ARGS="--max-tokens 4096"
+          if [ "${{ inputs.enable_thinking }}" = "true" ]; then
+            THINK_ARGS="--enable-thinking --max-tokens 16384"
+          fi
+          python scripts/eval_tab_anonymization.py \
+            --base-url "http://$ENDPOINT/v1" \
+            --model "$SERVED_MODEL" \
+            --limit "${{ inputs.eval_limit }}" \
+            --concurrency "$EVAL_CONCURRENCY" \
+            $THINK_ARGS \
+            --output tab_eval
+
       - name: Generate Benchmark Summary
         run: |
           echo "## vLLM Benchmark Result" >> $GITHUB_STEP_SUMMARY
@@ -265,12 +301,18 @@ jobs:
           echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
           grep -A 20 "============ Serving Benchmark Result" benchmark_output.log >> $GITHUB_STEP_SUMMARY
           echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
+          if [ -f tab_eval_summary.md ]; then
+            echo "" >> $GITHUB_STEP_SUMMARY
+            cat tab_eval_summary.md >> $GITHUB_STEP_SUMMARY
+          fi
 
       - name: Upload Benchmark Results
         uses: actions/upload-artifact@v4
         with:
           name: benchmark-results
-          path: benchmark_result.json
+          path: |
+            benchmark_result.json
+            tab_eval_*
 
       - name: Remove RunPod Pod
         if: always() && !(failure() && inputs.keep_pod_on_failure)
