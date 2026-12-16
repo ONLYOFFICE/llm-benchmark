@@ -35,6 +35,9 @@ from collections import Counter, defaultdict
 from datasets import load_dataset
 import llm_client
 
+# Only the parquet files of the requested split are downloaded (train alone is 34 GB).
+DATASET = "docling-project/DocLayNet-v1.2"
+
 # DocLayNet COCO category ids.
 CLASSES = {
     1: "caption",
@@ -123,10 +126,10 @@ def greedy_match(preds, gts, threshold, same_class):
 
 def load_pages(split, limit, seed, streaming):
     if streaming:
-        rows = load_dataset("docling-project/DocLayNet-v1.2", split=split, streaming=True)
+        rows = load_dataset(DATASET, data_files={split: f"data/{split}-*.parquet"}, split=split, streaming=True)
         selected = list(rows.take(limit or 50))
     else:
-        rows = load_dataset("docling-project/DocLayNet-v1.2", split=split)
+        rows = load_dataset(DATASET, data_files={split: f"data/{split}-*.parquet"}, split=split)
         rows = rows.remove_columns([c for c in ("pdf", "pdf_cells", "segmentation") if c in rows.column_names])
         by_category = defaultdict(list)
         for index, meta in enumerate(rows["metadata"]):
