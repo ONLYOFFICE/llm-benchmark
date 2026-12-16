@@ -114,8 +114,9 @@ on:
         options:
           - "none"
           - "tab-anonymization"
+          - "doclaynet-layout"
       eval_limit:
-        description: "Number of test documents for the quality test, 0 = all"
+        description: "Number of test documents / pages for the quality test, 0 = default (TAB: all 127, DocLayNet: 300)"
         required: false
         default: "0"
       enable_thinking:
@@ -274,7 +275,7 @@ jobs:
             | tee benchmark_output.log
 
       - name: Run Quality Evaluation
-        if: inputs.quality_eval == 'tab-anonymization'
+        if: inputs.quality_eval != 'none'
         env:
           SERVED_MODEL: ${{ inputs.model }}
           EVAL_CONCURRENCY: 32
@@ -284,13 +285,23 @@ jobs:
           if [ "${{ inputs.enable_thinking }}" = "true" ]; then
             THINK_ARGS="--enable-thinking --max-tokens 16384"
           fi
-          python scripts/eval_tab_anonymization.py \
+          LIMIT="${{ inputs.eval_limit }}"
+          case "${{ inputs.quality_eval }}" in
+            tab-anonymization)
+              SCRIPT=scripts/eval_tab_anonymization.py
+              ;;
+            doclaynet-layout)
+              SCRIPT=scripts/eval_doclaynet_layout.py
+              if [ "$LIMIT" = "0" ]; then LIMIT=300; fi
+              ;;
+          esac
+          python "$SCRIPT" \
             --base-url "http://$ENDPOINT/v1" \
             --model "$SERVED_MODEL" \
-            --limit "${{ inputs.eval_limit }}" \
+            --limit "$LIMIT" \
             --concurrency "$EVAL_CONCURRENCY" \
             $THINK_ARGS \
-            --output tab_eval
+            --output quality_eval
 
       - name: Generate Benchmark Summary
         run: |
@@ -301,9 +312,9 @@ jobs:
           echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
           grep -A 20 "============ Serving Benchmark Result" benchmark_output.log >> $GITHUB_STEP_SUMMARY
           echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
-          if [ -f tab_eval_summary.md ]; then
+          if [ -f quality_eval_summary.md ]; then
             echo "" >> $GITHUB_STEP_SUMMARY
-            cat tab_eval_summary.md >> $GITHUB_STEP_SUMMARY
+            cat quality_eval_summary.md >> $GITHUB_STEP_SUMMARY
           fi
 
       - name: Upload Benchmark Results
@@ -312,7 +323,7 @@ jobs:
           name: benchmark-results
           path: |
             benchmark_result.json
-            tab_eval_*
+            quality_eval_*
 
       - name: Remove RunPod Pod
         if: always() && !(failure() && inputs.keep_pod_on_failure)
