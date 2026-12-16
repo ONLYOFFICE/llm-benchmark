@@ -10,7 +10,8 @@ to mask. Every occurrence of a returned span in the document is masked.
 
 Metrics (mention level, close to the TAB paper):
   recall_direct / recall_quasi - share of DIRECT / QUASI mentions whose letters
-      and digits are all masked; computed per annotator, then averaged.
+      and digits are all masked (titles like "Mr" before a name are not
+      required); computed per annotator, then averaged.
   precision - share of predicted occurrences that overlap a mention which at
       least one annotator marked DIRECT or QUASI.
   f1 - harmonic mean of precision and recall over DIRECT + QUASI mentions.
@@ -52,6 +53,23 @@ Each span must be copied exactly as it appears in the document, without changes.
 def letters_and_digits(text, start, end):
     """Character positions inside [start, end) that are letters or digits."""
     return {i for i in range(start, end) if text[i].isalnum()}
+
+
+# Titles and honorifics before a name do not identify a person, so a mention
+# like "Mr Galip Yalman" counts as masked when "Galip Yalman" is masked.
+TITLES = re.compile(
+    r"^(?:(?:Mr|Mrs|Ms|Miss|Messrs|Mmes|Dr|Prof|Professor|Doctor|Judge|Lord|Lady|Sir|Dame|"
+    r"Captain|Colonel|General|Major|Lieutenant|Sergeant|Father|Sister)\.?\s+)+"
+)
+
+
+def required_positions(text, start, end, entity_type):
+    """Positions of a gold mention that must be masked for it to count as masked."""
+    if entity_type == "PERSON":
+        prefix = TITLES.match(text[start:end])
+        if prefix and prefix.end() < end - start:
+            start += prefix.end()
+    return letters_and_digits(text, start, end)
 
 
 def load_documents(split, limit):
@@ -108,7 +126,7 @@ def score_document(doc, spans):
         for m in mentions:
             if m["identifier_type"] not in MASK_TYPES:
                 continue
-            chars = letters_and_digits(text, m["start_offset"], m["end_offset"])
+            chars = required_positions(text, m["start_offset"], m["end_offset"], m["entity_type"])
             hit = 1 if chars and chars <= masked else 0
             per_type[m["identifier_type"]][0] += hit / len(annotators)
             per_type[m["identifier_type"]][1] += 1 / len(annotators)
@@ -170,8 +188,9 @@ def ratio(a, b):
 
 async def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--base-url", required=True, help="Server URL, e.g. http://host:8000/v1")
-    parser.add_argument("--model", required=True, help="Model name as served")
+    parser.add_argument("--base-url", help="Server URL, e.g. http://host:8000/v1")
+    parser.add_argument("--model", help="Model name as served")
+    parser.add_argument("--rescore", help="Score saved *_predictions.jsonl instead of querying a server")
     parser.add_argument("--api-key", default="EMPTY")
     parser.add_argument("--split", default="test")
     parser.add_argument("--limit", type=int, default=0, help="Number of documents, 0 = all")
@@ -181,15 +200,25 @@ async def main():
     parser.add_argument("--enable-thinking", action="store_true")
     parser.add_argument("--output", default="tab_eval")
     args = parser.parse_args()
+    if not args.rescore and not (args.base_url and args.model):
+        parser.error("--base-url and --model are required unless --rescore is given")
 
     docs = load_documents(args.split, args.limit)
     print(f"TAB {args.split}: {len(docs)} documents", flush=True)
 
-    client = AsyncOpenAI(base_url=args.base_url, api_key=args.api_key, timeout=1800)
-    semaphore = asyncio.Semaphore(args.concurrency)
-    started = time.perf_counter()
-    results = await asyncio.gather(*(annotate(client, args, d, semaphore) for d in docs))
-    wall_time = time.perf_counter() - started
+    if args.rescore:
+        with open(args.rescore, encoding="utf-8") as f:
+            saved = [json.loads(line) for line in f]
+        results = [{k: v for k, v in r.items() if k != "score"} for r in saved]
+        ids = {r["doc_id"] for r in results}
+        docs = [d for d in docs if d["doc_id"] in ids]
+        wall_time = 0.0
+    else:
+        client = AsyncOpenAI(base_url=args.base_url, api_key=args.api_key, timeout=1800)
+        semaphore = asyncio.Semaphore(args.concurrency)
+        started = time.perf_counter()
+        results = await asyncio.gather(*(annotate(client, args, d, semaphore) for d in docs))
+        wall_time = time.perf_counter() - started
 
     by_id = {d["doc_id"]: d for d in docs}
     totals_type = defaultdict(lambda: [0.0, 0.0])
