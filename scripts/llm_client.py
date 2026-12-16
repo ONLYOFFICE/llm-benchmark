@@ -8,6 +8,9 @@ Both return a dict with content, prompt_tokens, completion_tokens and
 finish_reason ("stop", "length" or the backend's own reason).
 """
 
+import json
+import os
+
 PROVIDERS = ("openai", "anthropic")
 
 
@@ -16,6 +19,9 @@ def add_arguments(parser):
     parser.add_argument("--base-url", help="Server URL, e.g. http://host:8000/v1 (openai provider)")
     parser.add_argument("--model", help="Model name as served, or a Claude model id such as claude-opus-5-5")
     parser.add_argument("--api-key", default="EMPTY", help="API key for the openai provider")
+    parser.add_argument("--api-key-env", help="Read the openai provider's API key from this environment variable")
+    parser.add_argument("--extra-body", help="JSON object sent as extra request fields by the openai provider, "
+                        "replacing the default chat_template_kwargs, e.g. '{\"thinking\": {\"type\": \"disabled\"}}'")
     parser.add_argument("--effort", default="low", choices=["low", "medium", "high", "xhigh", "max"],
                         help="Thinking effort for the anthropic provider")
 
@@ -36,7 +42,8 @@ def make_client(args):
         return AsyncAnthropic(max_retries=8, timeout=1800)
     from openai import AsyncOpenAI
 
-    return AsyncOpenAI(base_url=args.base_url, api_key=args.api_key, timeout=1800)
+    api_key = os.environ[args.api_key_env] if args.api_key_env else args.api_key
+    return AsyncOpenAI(base_url=args.base_url, api_key=api_key, max_retries=8, timeout=1800)
 
 
 async def chat(client, args, system, user_text, image_png_b64=None):
@@ -58,7 +65,8 @@ async def _chat_openai(client, args, system, user_text, image_png_b64):
         messages=[{"role": "system", "content": system}, {"role": "user", "content": user}],
         temperature=args.temperature,
         max_tokens=args.max_tokens,
-        extra_body={"chat_template_kwargs": {"enable_thinking": args.enable_thinking}},
+        extra_body=json.loads(args.extra_body) if args.extra_body
+        else {"chat_template_kwargs": {"enable_thinking": args.enable_thinking}},
     )
     usage = response.usage
     return {
