@@ -4,17 +4,84 @@ on:
   workflow_dispatch:
     inputs:
       gpu_type:
-        description: "GPU Type"
+        description: "GPU type (RunPod id, VRAM per GPU)"
+        type: choice
+        required: true
+        default: "NVIDIA H200"
+        options:
+          - "NVIDIA L40S"
+          - "NVIDIA A100 80GB PCIe"
+          - "NVIDIA A100-SXM4-80GB"
+          - "NVIDIA RTX PRO 6000 Blackwell Server Edition"
+          - "NVIDIA RTX PRO 6000 Blackwell Workstation Edition"
+          - "NVIDIA H100 80GB HBM3"
+          - "NVIDIA H100 NVL"
+          - "NVIDIA H200"
+          - "NVIDIA B200"
+      gpu_count:
+        description: "Number of GPUs (also used as --tensor-parallel-size)"
+        type: choice
+        required: true
+        default: "1"
+        options:
+          - "1"
+          - "2"
+          - "4"
+          - "8"
+      container_disk_gb:
+        description: "Container disk size in GB (must fit model weights)"
         required: false
-        default: "NVIDIA RTX 2000 Ada Generation"
+        default: "120"
+      image_name:
+        description: "vLLM server image"
+        required: false
+        default: "vllm/vllm-openai:latest"
       model:
         description: "Model to benchmark"
         required: true
-        default: "neuralmagic/Meta-Llama-3.1-8B-Instruct-FP8"
+        default: "Qwen/Qwen3.8-27B"
       max_model_len:
         description: "Max model context length (input + output tokens)"
+        type: choice
+        required: true
+        default: "32768"
+        options:
+          - "8192"
+          - "16384"
+          - "32768"
+          - "65536"
+          - "131072"
+          - "262144"
+      max_num_seqs:
+        description: "Max concurrent sequences on the server (hybrid models like Qwen3.8 need one Mamba cache block per sequence)"
+        type: choice
+        required: true
+        default: "256"
+        options:
+          - "64"
+          - "128"
+          - "256"
+          - "512"
+      server_args:
+        description: "Additional vLLM server arguments (optional)"
         required: false
-        default: "32768"  
+        default: "--reasoning-parser qwen3"
+      profile:
+        description: "Request profile, input/output tokens (custom = use input_len/output_len)"
+        type: choice
+        required: true
+        default: "anon-chunk 3500/1000"
+        options:
+          - "anon-chunk 3500/1000"
+          - "anon-rewrite 3500/3300"
+          - "anon-full-doc 12000/4000"
+          - "layout-page 4000/1500"
+          - "short 1024/256"
+          - "custom"
+      wait_timeout_min:
+        description: "Minutes to wait for the server to load the model"
+        required: false
+        default: "30"
       dataset_name:
         description: "Dataset Name"
         required: false
@@ -22,33 +89,69 @@ on:
       dataset_path:
         description: "Dataset Path"
         required: false
-        default: ""        
+        default: ""
       num_prompts:
         description: "Number of prompts"
         required: false
         default: "20"
       input_len:
-        description: "Input length (tokens)"
+        description: "Input length (tokens), only for profile=custom"
         required: false
         default: "1024"
       output_len:
-        description: "Output length (tokens)"
+        description: "Output length (tokens), only for profile=custom"
         required: false
         default: "256"
       extra_args:
-        description: "Additional vLLM CLI arguments (optional)"
+        description: "Additional vllm bench serve arguments (optional)"
         required: false
-        default: ""        
+        default: ""
+      keep_pod_on_failure:
+        description: "Keep the pod if the run fails (to read vLLM logs in RunPod console; remove it manually)"
+        type: boolean
+        required: false
+        default: false
 
 jobs:
   benchmark:
     name: Run vLLM Benchmark
     runs-on: ubuntu-latest
     env:
-      IMAGE_NAME: "vllm/vllm-openai:v0.8.5"
+      GPU_TYPE: ${{ inputs.gpu_type }}
+      GPU_COUNT: ${{ inputs.gpu_count }}
+      CONTAINER_DISK_GB: ${{ inputs.container_disk_gb }}
+      IMAGE_NAME: ${{ inputs.image_name }}
+      MODEL: ${{ inputs.model }}
+      MAX_MODEL_LEN: ${{ inputs.max_model_len }}
+      MAX_NUM_SEQS: ${{ inputs.max_num_seqs }}
+      SERVER_ARGS: ${{ inputs.server_args }}
+      WAIT_TIMEOUT_MIN: ${{ inputs.wait_timeout_min }}
+      HF_TOKEN: ${{ secrets.HF_TOKEN }}
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+
+      - name: Resolve request profile
+        env:
+          PROFILE: ${{ inputs.profile }}
+          CUSTOM_INPUT_LEN: ${{ inputs.input_len }}
+          CUSTOM_OUTPUT_LEN: ${{ inputs.output_len }}
+        run: |
+          if [ "$PROFILE" = "custom" ]; then
+            INPUT_LEN="$CUSTOM_INPUT_LEN"
+            OUTPUT_LEN="$CUSTOM_OUTPUT_LEN"
+          else
+            LENS="${PROFILE##* }"
+            INPUT_LEN="${LENS%/*}"
+            OUTPUT_LEN="${LENS#*/}"
+          fi
+          if [ $(( INPUT_LEN + OUTPUT_LEN )) -gt "$MAX_MODEL_LEN" ]; then
+            echo "::error::input_len + output_len ($INPUT_LEN + $OUTPUT_LEN) exceeds max_model_len ($MAX_MODEL_LEN)"
+            exit 1
+          fi
+          echo "Profile: $PROFILE -> input_len=$INPUT_LEN, output_len=$OUTPUT_LEN"
+          echo "INPUT_LEN=$INPUT_LEN" >> $GITHUB_ENV
+          echo "OUTPUT_LEN=$OUTPUT_LEN" >> $GITHUB_ENV
 
       - name: Install RunPod CLI
         run: wget --quiet --show-progress https://github.com/Run-Pod/runpodctl/releases/download/v1.14.3/runpodctl-linux-amd64 -O runpodctl && chmod +x runpodctl && sudo cp runpodctl /usr/bin/runpodctl
@@ -59,22 +162,62 @@ jobs:
 
       - name: Create RunPod Instance
         run: |
+          ENV_ARGS=()
+          if [ -n "$HF_TOKEN" ]; then
+            ENV_ARGS=(--env "HF_TOKEN=$HF_TOKEN")
+          fi
           CREATE_OUTPUT=$(runpodctl create pod \
+            --name "vllm-benchmark-${{ github.run_id }}" \
             --ports "8000/tcp" \
             --secureCloud \
-            --gpuType "${{ inputs.gpu_type }}" \
+            --gpuType "$GPU_TYPE" \
+            --gpuCount "$GPU_COUNT" \
+            --containerDiskSize "$CONTAINER_DISK_GB" \
             --imageName "$IMAGE_NAME" \
-            --args "--model ${{ inputs.model }} --max-model-len ${{ inputs.max_model_len }} --port 8000 --gpu-memory-utilization 0.95")
+            "${ENV_ARGS[@]}" \
+            --args "--model $MODEL --max-model-len $MAX_MODEL_LEN --max-num-seqs $MAX_NUM_SEQS --tensor-parallel-size $GPU_COUNT --port 8000 --gpu-memory-utilization 0.95 $SERVER_ARGS")
+          echo "$CREATE_OUTPUT"
           POD_ID=$(echo "$CREATE_OUTPUT" | awk -F'"' '/pod "/ {print $2}')
+          if [ -z "$POD_ID" ]; then
+            echo "::error::Failed to create pod"
+            exit 1
+          fi
           echo "POD_ID=$POD_ID" >> $GITHUB_ENV
 
-      - name: Wait for RunPod Instance
-        run: sleep 220
-
-      - name: Retrieve RunPod Endpoint
+      - name: Wait for vLLM Server
+        env:
+          RUNPOD_API_KEY: ${{ secrets.API_KEY }}
         run: |
-          ENDPOINT=$(echo "$(runpodctl get pod $POD_ID -a)" | grep -oP '\d+\.\d+\.\d+\.\d+:\d+(?=->8000)')
-          echo "ENDPOINT=$ENDPOINT" >> $GITHUB_ENV
+          DEADLINE=$(( $(date +%s) + WAIT_TIMEOUT_MIN * 60 ))
+          ENDPOINT=""
+          while [ "$(date +%s)" -lt "$DEADLINE" ]; do
+            if [ -z "$ENDPOINT" ]; then
+              ENDPOINT=$(runpodctl get pod "$POD_ID" -a | grep -oP '\d+\.\d+\.\d+\.\d+:\d+(?=->8000)' || true)
+            fi
+            if [ -n "$ENDPOINT" ] && curl -sf -o /dev/null "http://$ENDPOINT/health"; then
+              echo "vLLM server is ready at $ENDPOINT"
+              echo "ENDPOINT=$ENDPOINT" >> $GITHUB_ENV
+              exit 0
+            fi
+            POD_STATE=$(curl -s -X POST "https://api.runpod.io/graphql?api_key=$RUNPOD_API_KEY" \
+              -H "Content-Type: application/json" \
+              -d "{\"query\":\"query { pod(input: {podId: \\\"$POD_ID\\\"}) { desiredStatus lastStatusChange runtime { uptimeInSeconds } } }\"}" \
+              | jq -c '.data.pod // .' 2>/dev/null || true)
+            echo "Waiting for server (endpoint: ${ENDPOINT:-not assigned yet}), pod: $POD_STATE"
+            UPTIME=$(echo "$POD_STATE" | jq -r '.runtime.uptimeInSeconds // empty' 2>/dev/null || true)
+            if [ -n "$UPTIME" ] && [ -n "$PREV_UPTIME" ] && [ "$UPTIME" -lt "$PREV_UPTIME" ]; then
+              RESTARTS=$(( ${RESTARTS:-0} + 1 ))
+              echo "::warning::Container restarted ($RESTARTS), vLLM is probably crashing on startup"
+              if [ "$RESTARTS" -ge 3 ]; then
+                echo "::error::Container restarted $RESTARTS times, vLLM fails to start. Rerun with keep_pod_on_failure to read the logs in RunPod console"
+                exit 1
+              fi
+            fi
+            [ -n "$UPTIME" ] && PREV_UPTIME="$UPTIME"
+            sleep 30
+          done
+          echo "::error::vLLM server did not become ready within $WAIT_TIMEOUT_MIN minutes"
+          exit 1
 
       - name: Set up Python
         uses: actions/setup-python@v4
@@ -88,7 +231,7 @@ jobs:
             DATASET_ARGS="$DATASET_ARGS --dataset-path ${{ inputs.dataset_path }}"
           fi
           echo "DATASET_ARGS=$DATASET_ARGS" >> $GITHUB_ENV
-    
+
       - name: Install uv
         run: |
           python -m pip install uv
@@ -103,11 +246,11 @@ jobs:
             --backend openai \
             --base-url "http://$ENDPOINT" \
             $DATASET_ARGS \
-            --model ${{ inputs.model }} \
+            --model "$MODEL" \
             --num-prompts ${{ inputs.num_prompts }} \
             --seed 12345 \
-            --input-len ${{ inputs.input_len }} \
-            --output-len ${{ inputs.output_len }} \
+            --input-len "$INPUT_LEN" \
+            --output-len "$OUTPUT_LEN" \
             ${{ inputs.extra_args }} \
             --save-result \
             --result-filename benchmark_result.json \
@@ -116,6 +259,9 @@ jobs:
       - name: Generate Benchmark Summary
         run: |
           echo "## vLLM Benchmark Result" >> $GITHUB_STEP_SUMMARY
+          echo "Model: \`$MODEL\`, GPU: $GPU_COUNT x $GPU_TYPE, image: \`$IMAGE_NAME\`" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "Profile: ${{ inputs.profile }} (input $INPUT_LEN / output $OUTPUT_LEN tokens), max_model_len: $MAX_MODEL_LEN, prompts: ${{ inputs.num_prompts }}" >> $GITHUB_STEP_SUMMARY
           echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
           grep -A 20 "============ Serving Benchmark Result" benchmark_output.log >> $GITHUB_STEP_SUMMARY
           echo "\`\`\`" >> $GITHUB_STEP_SUMMARY
@@ -127,5 +273,18 @@ jobs:
           path: benchmark_result.json
 
       - name: Remove RunPod Pod
-        if: always()
-        run: runpodctl remove pod $POD_ID
+        if: always() && !(failure() && inputs.keep_pod_on_failure)
+        run: |
+          if [ -n "$POD_ID" ]; then
+            runpodctl remove pod "$POD_ID"
+          fi
+
+      - name: Report Kept Pod
+        if: failure() && inputs.keep_pod_on_failure
+        run: |
+          if [ -n "$POD_ID" ]; then
+            MSG="Pod $POD_ID was kept for debugging and is still billed. Check its logs in the RunPod console, then remove it: runpodctl remove pod $POD_ID"
+            echo "::warning::$MSG"
+            echo "## Pod kept" >> $GITHUB_STEP_SUMMARY
+            echo "$MSG" >> $GITHUB_STEP_SUMMARY
+          fi
