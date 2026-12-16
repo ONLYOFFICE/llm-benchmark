@@ -18,6 +18,8 @@ Metrics (mention level, close to the TAB paper):
 
 The server must expose an OpenAI-compatible /v1/chat/completions endpoint
 (vLLM or llama-server).
+With --provider anthropic the model is called through the Claude API instead
+(for example --model claude-opus-5-5); see llm_client.py.
 """
 
 import argparse
@@ -30,7 +32,7 @@ import time
 from collections import defaultdict
 
 from datasets import load_dataset
-from openai import AsyncOpenAI
+import llm_client
 
 MASK_TYPES = ("DIRECT", "QUASI")
 
@@ -151,35 +153,15 @@ def score_document(doc, spans):
 
 
 async def annotate(client, args, doc, semaphore):
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": f"{doc['task'].replace('Annotate the document to anonymise', 'Anonymize the document to protect')}\n\nDocument:\n{doc['text']}"},
-    ]
-    extra_body = {"chat_template_kwargs": {"enable_thinking": args.enable_thinking}}
+    user_text = f"{doc['task'].replace('Annotate the document to anonymise', 'Anonymize the document to protect')}\n\nDocument:\n{doc['text']}"
     async with semaphore:
         started = time.perf_counter()
         try:
-            response = await client.chat.completions.create(
-                model=args.model,
-                messages=messages,
-                temperature=args.temperature,
-                max_tokens=args.max_tokens,
-                extra_body=extra_body,
-            )
+            reply = await llm_client.chat(client, args, SYSTEM_PROMPT, user_text)
         except Exception as error:  # noqa: BLE001 - keep evaluating other documents
             return {"doc_id": doc["doc_id"], "error": str(error)}
         latency = time.perf_counter() - started
-    content = response.choices[0].message.content
-    usage = response.usage
-    return {
-        "doc_id": doc["doc_id"],
-        "latency_s": latency,
-        "prompt_tokens": usage.prompt_tokens if usage else None,
-        "completion_tokens": usage.completion_tokens if usage else None,
-        "finish_reason": response.choices[0].finish_reason,
-        "content": content,
-        "spans": parse_spans(content),
-    }
+    return {"doc_id": doc["doc_id"], "latency_s": latency, **reply, "spans": parse_spans(reply["content"])}
 
 
 def ratio(a, b):
@@ -188,10 +170,8 @@ def ratio(a, b):
 
 async def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--base-url", help="Server URL, e.g. http://host:8000/v1")
-    parser.add_argument("--model", help="Model name as served")
+    llm_client.add_arguments(parser)
     parser.add_argument("--rescore", help="Score saved *_predictions.jsonl instead of querying a server")
-    parser.add_argument("--api-key", default="EMPTY")
     parser.add_argument("--split", default="test")
     parser.add_argument("--limit", type=int, default=0, help="Number of documents, 0 = all")
     parser.add_argument("--concurrency", type=int, default=16)
@@ -200,8 +180,7 @@ async def main():
     parser.add_argument("--enable-thinking", action="store_true")
     parser.add_argument("--output", default="tab_eval")
     args = parser.parse_args()
-    if not args.rescore and not (args.base_url and args.model):
-        parser.error("--base-url and --model are required unless --rescore is given")
+    llm_client.check_arguments(parser, args)
 
     docs = load_documents(args.split, args.limit)
     print(f"TAB {args.split}: {len(docs)} documents", flush=True)
@@ -214,7 +193,7 @@ async def main():
         docs = [d for d in docs if d["doc_id"] in ids]
         wall_time = 0.0
     else:
-        client = AsyncOpenAI(base_url=args.base_url, api_key=args.api_key, timeout=1800)
+        client = llm_client.make_client(args)
         semaphore = asyncio.Semaphore(args.concurrency)
         started = time.perf_counter()
         results = await asyncio.gather(*(annotate(client, args, d, semaphore) for d in docs))

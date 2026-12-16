@@ -16,6 +16,8 @@ Metrics:
 
 The server must expose an OpenAI-compatible /v1/chat/completions endpoint with
 image input (vLLM with a multimodal model, or llama-server with --mmproj).
+With --provider anthropic the model is called through the Claude API instead
+(for example --model claude-opus-5-5); see llm_client.py.
 """
 
 import argparse
@@ -31,7 +33,7 @@ import time
 from collections import Counter, defaultdict
 
 from datasets import load_dataset
-from openai import AsyncOpenAI
+import llm_client
 
 # DocLayNet COCO category ids.
 CLASSES = {
@@ -70,10 +72,19 @@ Element types:
 - page_header: running header at the top of the page (document name, chapter name, page number)
 - page_footer: running footer at the bottom of the page (page number, copyright)
 
-Bounding box: [x1, y1, x2, y2] in coordinates normalized to 0-1000, where (0, 0) is the top-left and (1000, 1000) is the bottom-right corner of the image.
+{bbox_rule}
 
 Return only valid JSON in the format:
-{"elements": [{"type": "section_header", "bbox": [80, 120, 600, 150]}, {"type": "text", "bbox": [80, 160, 920, 300]}]}"""
+{{"elements": [{{"type": "section_header", "bbox": [80, 120, 600, 150]}}, {{"type": "text", "bbox": [80, 160, 920, 300]}}]}}"""
+
+BBOX_RULES = {
+    "norm1000": "Bounding box: [x1, y1, x2, y2] in coordinates normalized to 0-1000, where (0, 0) is the top-left and (1000, 1000) is the bottom-right corner of the image.",
+    "pixel": "Bounding box: [x1, y1, x2, y2] in absolute pixel coordinates of the image, where (0, 0) is the top-left corner. The image is {width}x{height} pixels.",
+}
+
+
+def system_prompt(coords, width, height):
+    return SYSTEM_PROMPT.format(bbox_rule=BBOX_RULES[coords].format(width=width, height=height))
 
 
 def to_xyxy(bbox):
@@ -186,36 +197,15 @@ def parse_elements(content, width, height, coords):
 
 
 async def recognize(client, args, page, semaphore):
-    messages = [
-        {"role": "system", "content": SYSTEM_PROMPT},
-        {"role": "user", "content": [
-            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{page['image_b64']}"}},
-            {"type": "text", "text": "Find all layout elements on this page."},
-        ]},
-    ]
-    extra_body = {"chat_template_kwargs": {"enable_thinking": args.enable_thinking}}
+    system = system_prompt(args.coords, page["width"], page["height"])
     async with semaphore:
         started = time.perf_counter()
         try:
-            response = await client.chat.completions.create(
-                model=args.model,
-                messages=messages,
-                temperature=args.temperature,
-                max_tokens=args.max_tokens,
-                extra_body=extra_body,
-            )
+            reply = await llm_client.chat(client, args, system, "Find all layout elements on this page.", page["image_b64"])
         except Exception as error:  # noqa: BLE001 - keep evaluating other pages
             return {"page_id": page["page_id"], "error": str(error)}
         latency = time.perf_counter() - started
-    usage = response.usage
-    return {
-        "page_id": page["page_id"],
-        "latency_s": latency,
-        "prompt_tokens": usage.prompt_tokens if usage else None,
-        "completion_tokens": usage.completion_tokens if usage else None,
-        "finish_reason": response.choices[0].finish_reason,
-        "content": response.choices[0].message.content,
-    }
+    return {"page_id": page["page_id"], "latency_s": latency, **reply}
 
 
 def ratio(a, b):
@@ -228,9 +218,7 @@ def f1(p, r):
 
 async def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--base-url", help="Server URL, e.g. http://host:8000/v1")
-    parser.add_argument("--model", help="Model name as served")
-    parser.add_argument("--api-key", default="EMPTY")
+    llm_client.add_arguments(parser)
     parser.add_argument("--split", default="test")
     parser.add_argument("--limit", type=int, default=300, help="Number of pages, 0 = all")
     parser.add_argument("--seed", type=int, default=0)
@@ -245,8 +233,7 @@ async def main():
     parser.add_argument("--rescore", help="Score saved *_predictions.jsonl instead of querying a server")
     parser.add_argument("--output", default="layout_eval")
     args = parser.parse_args()
-    if not args.rescore and not (args.base_url and args.model):
-        parser.error("--base-url and --model are required unless --rescore is given")
+    llm_client.check_arguments(parser, args)
 
     if args.rescore:
         with open(args.rescore, encoding="utf-8") as f:
@@ -256,7 +243,7 @@ async def main():
     else:
         page_list = load_pages(args.split, args.limit, args.seed, args.streaming)
         print(f"DocLayNet {args.split}: {len(page_list)} pages, {dict(Counter(p['doc_category'] for p in page_list))}", flush=True)
-        client = AsyncOpenAI(base_url=args.base_url, api_key=args.api_key, timeout=1800)
+        client = llm_client.make_client(args)
         semaphore = asyncio.Semaphore(args.concurrency)
         started = time.perf_counter()
         results = await asyncio.gather(*(recognize(client, args, p, semaphore) for p in page_list))
