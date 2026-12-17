@@ -4,6 +4,7 @@ The API key is read from RUNPOD_API_KEY.
 
   volumes                                  list network volumes
   volume-create NAME SIZE_GB DATA_CENTER   create a network volume [--type HIGH_PERFORMANCE]
+  volume-delete VOLUME_ID --name NAME      delete a network volume and all data on it
   gpus DATA_CENTER                         GPU availability in a data center
   create NAME --image IMG --gpu ID ...     create a pod; arguments after -- go to the image entrypoint
   status POD_ID                            pod state as JSON
@@ -54,6 +55,15 @@ def cmd_volume_create(args):
     if args.type:
         body["type"] = args.type
     print(json.dumps(request("POST", "/network-volumes", body), indent=2))
+
+
+def cmd_volume_delete(args):
+    # The name must match too, so a mistyped id cannot delete another volume.
+    volume = request("GET", f"/network-volumes/{args.volume_id}")
+    if volume.get("name") != args.name:
+        sys.exit(f"volume {args.volume_id} is named {volume.get('name')!r}, not {args.name!r}; nothing deleted")
+    request("DELETE", f"/network-volumes/{args.volume_id}")
+    print(f"deleted volume {args.volume_id} ({args.name}, {volume.get('size')} GB, {volume.get('dataCenter')})")
 
 
 def cmd_gpus(args):
@@ -171,6 +181,11 @@ def main():
     p.add_argument("data_center")
     p.add_argument("--type", choices=["STANDARD", "HIGH_PERFORMANCE"])
     p.set_defaults(func=cmd_volume_create)
+
+    p = sub.add_parser("volume-delete")
+    p.add_argument("volume_id")
+    p.add_argument("--name", required=True, help="The volume's name, as a check against a wrong id")
+    p.set_defaults(func=cmd_volume_delete)
 
     p = sub.add_parser("gpus")
     p.add_argument("data_center")
